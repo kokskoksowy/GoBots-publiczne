@@ -44,10 +44,10 @@ func PingServer(ip, port, proxyAddr string, version int) (Response, error) {
 			SendID(0)
 
 		conn.State = "status"
-		packetbuilder.Connection(conn).Send("ping_start", 1234)
+		packetbuilder.Connection(conn).Send("ping_start", 774)
 	})
 
-	conn.OnPacketInState("status", "server_info", func(data []byte) {
+	conn.OnPacketInState("status", "server_info", 774, func(data []byte) {
 		jsonText, err := decodeStatusJSON(data)
 		if err != nil {
 			select {
@@ -62,10 +62,10 @@ func PingServer(ip, port, proxyAddr string, version int) (Response, error) {
 		pingStart = time.Now()
 		packetbuilder.Connection(conn).
 			WriteLong(pingStart.UnixMilli()).
-			Send("ping", 1234)
+			Send("ping", 774)
 	})
 
-	conn.OnPacketInState("status", "ping", func(data []byte) {
+	conn.OnPacketInState("status", "ping", 774, func(data []byte) {
 		_ = data
 		if !pingStart.IsZero() {
 			select {

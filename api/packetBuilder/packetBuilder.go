@@ -3,12 +3,132 @@ package packetbuilder
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
 
 	translator "GoBots/api/translator"
 )
+
+type compatibilityRule struct {
+	Versions []int    `json:"versions"`
+	Build    []string `json:"build"`
+}
+
+type compatibilityRegistry struct {
+	states map[string]map[string]map[string][]compatibilityRule
+}
+
+func loadCompatibilityRegistry() compatibilityRegistry {
+	_, currentFile, _, ok := runtime.Caller(0)
+	if !ok {
+		return compatibilityRegistry{}
+	}
+
+	compatPath := filepath.Clean(filepath.Join(filepath.Dir(currentFile), "..", "protocol", "compatibility.json"))
+	raw, err := os.ReadFile(compatPath)
+	if err != nil {
+		return compatibilityRegistry{}
+	}
+
+	var parsed map[string]map[string]map[string][]compatibilityRule
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return compatibilityRegistry{}
+	}
+
+	return compatibilityRegistry{states: parsed}
+}
+
+func (r compatibilityRegistry) packetCompatibilityVersions(packetName, state, direction string, supportedVersions ...int) ([]int, bool) {
+	if r.states == nil {
+		return nil, false
+	}
+
+	stateMap, ok := r.states[state]
+	if !ok {
+		return nil, false
+	}
+
+	directionMap, ok := stateMap[direction]
+	if !ok {
+		return nil, false
+	}
+
+	rules, ok := directionMap[packetName]
+	if !ok || len(rules) == 0 {
+		return nil, false
+	}
+
+	merged := make([]int, 0)
+	seen := make(map[int]struct{})
+
+	for _, supportedVersion := range supportedVersions {
+		for _, rule := range rules {
+			if !containsVersion(rule.Versions, supportedVersion) {
+				continue
+			}
+
+			for _, version := range rule.Versions {
+				if _, exists := seen[version]; exists {
+					continue
+				}
+				seen[version] = struct{}{}
+				merged = append(merged, version)
+			}
+			break
+		}
+	}
+
+	if len(merged) == 0 {
+		return nil, false
+	}
+
+	return merged, true
+}
+
+func containsVersion(values []int, target int) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
+}
+
+func CheckPacketCompatibility(packetName, state, direction string, protocol int, supportedVersions ...int) ([]int, bool, bool) {
+	versions, ok := compatibilityData.packetCompatibilityVersions(packetName, state, direction, supportedVersions...)
+	if !ok {
+		return nil, false, false
+	}
+	return versions, true, containsVersion(versions, protocol)
+}
+
+func FormatVersionRange(values []int) string {
+	if len(values) == 0 {
+		return "unknown"
+	}
+	lowest := values[0]
+	highest := values[0]
+	for _, value := range values[1:] {
+		if value < lowest {
+			lowest = value
+		}
+		if value > highest {
+			highest = value
+		}
+	}
+	if lowest == highest {
+		return strconv.Itoa(lowest)
+	}
+	return fmt.Sprintf("%d-%d", highest, lowest)
+}
+
+var compatibilityData = loadCompatibilityRegistry()
 
 type Builder struct {
 	conn  net.Conn
@@ -214,7 +334,7 @@ func (b *Builder) SendID(packetID int) {
 	}
 }
 
-func (b *Builder) Send(packetName string, SupportedProtocol int) {
+func (b *Builder) Send(packetName string, SupportedProtocol int, supportedVersions ...int) {
 	type protocolStateCarrier interface {
 		GetProtocol() int
 		GetState() string
@@ -227,6 +347,11 @@ func (b *Builder) Send(packetName string, SupportedProtocol int) {
 
 	state := conn.GetState()
 	protocol := conn.GetProtocol()
+
+	compatibilityVersions := append([]int{SupportedProtocol}, supportedVersions...)
+	if versions, ok, compatible := CheckPacketCompatibility(packetName, state, "out", protocol, compatibilityVersions...); ok && !compatible {
+		fmt.Printf("OUTGOING packet %s state %s nie jest kompatybilny z %d, wspiera tylko %s\n", packetName, state, protocol, FormatVersionRange(versions))
+	}
 
 	packetID := translator.StringToProtocol(packetName, protocol, state, "out")
 	if packetID < 0 {

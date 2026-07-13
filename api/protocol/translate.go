@@ -1,6 +1,7 @@
 package protocol
 
 var stringToProtocol = map[string]int{
+	"1.21.1": 767,
 	"1.21.3": 768,
 	"1.21.4": 769,
 	"1.21.5": 770,
@@ -12,6 +13,7 @@ var stringToProtocol = map[string]int{
 }
 
 var protocolToString = map[int]string{
+	767: "1.21.1",
 	768: "1.21.3",
 	769: "1.21.4",
 	770: "1.21.5",

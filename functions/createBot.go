@@ -34,8 +34,10 @@ type ChatHandler func(message string)
 type SystemChatHandler func(message string)
 type PacketNameHandler func(data []byte)
 type statePacketHandler struct {
-	state   string
-	handler PacketNameHandler
+	state             string
+	packetName        string
+	supportedVersions []int
+	handler           PacketNameHandler
 }
 
 type Bot struct {
@@ -106,9 +108,9 @@ func CreateBot(proxyAddr, ip, port, name string, protocol int, intent int) (*Bot
 		bot.emitEnded(reason)
 		_ = bot.Close()
 	}
-	bot.OnPacketInState("login", "disconnect", registerDisconnect)
-	bot.OnPacketInState("configuration", "disconnect", registerDisconnect)
-	bot.OnPacketInState("play", "kick_disconnect", registerDisconnect)
+	bot.OnPacketInState("login", "disconnect", 774, registerDisconnect)
+	bot.OnPacketInState("configuration", "disconnect", 774, registerDisconnect)
+	bot.OnPacketInState("play", "kick_disconnect", 774, registerDisconnect)
 
 	return bot, nil
 }
@@ -132,7 +134,7 @@ func (b *Bot) GetProtocol() int {
 	return b.Protocol
 }
 
-func (b *Bot) OnPacketInState(state, packetName string, handler func([]byte)) {
+func (b *Bot) OnPacketInState(state, packetName string, supportedProtocol int, handler func([]byte), supportedVersions ...int) {
 	if state == "" {
 		log.Fatalf("error: empty state for packet %q", packetName)
 	}
@@ -146,8 +148,10 @@ func (b *Bot) OnPacketInState(state, packetName string, handler func([]byte)) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.packetFns[packetName] = append(b.packetFns[packetName], statePacketHandler{
-		state:   state,
-		handler: handler,
+		state:             state,
+		packetName:        packetName,
+		supportedVersions: append([]int{supportedProtocol}, supportedVersions...),
+		handler:           handler,
 	})
 }
 
@@ -157,6 +161,55 @@ func (b *Bot) GetState() string {
 
 func (b *Bot) GetCompressionThreshold() int {
 	return b.ComprestionThreshold
+}
+
+func selectBestPacketHandlerForProtocol(packetName, state string, protocol int, handlers []statePacketHandler) (statePacketHandler, bool) {
+	var best statePacketHandler
+	var bestDistance int
+	var found bool
+
+	for _, handler := range handlers {
+		if handler.state != state || handler.packetName != packetName {
+			continue
+		}
+		if len(handler.supportedVersions) == 0 {
+			continue
+		}
+		if versions, ok, _ := packetbuilder.CheckPacketCompatibility(handler.packetName, handler.state, "in", protocol, handler.supportedVersions...); ok {
+			distance := nearestVersionDistance(protocol, versions)
+			if !found || distance < bestDistance {
+				best = handler
+				bestDistance = distance
+				found = true
+			}
+		}
+	}
+
+	if !found {
+		return statePacketHandler{}, false
+	}
+	return best, true
+}
+
+func nearestVersionDistance(protocol int, versions []int) int {
+	if len(versions) == 0 {
+		return 1 << 30
+	}
+	best := abs(protocol - versions[0])
+	for _, version := range versions[1:] {
+		distance := abs(protocol - version)
+		if distance < best {
+			best = distance
+		}
+	}
+	return best
+}
+
+func abs(value int) int {
+	if value < 0 {
+		return -value
+	}
+	return value
 }
 
 func (b *Bot) Chat(message string) {
@@ -171,7 +224,7 @@ func (b *Bot) Chat(message string) {
 		}
 		packetbuilder.Connection(b).
 			WriteString(command).
-			Send("chat_command", 1234)
+			Send("chat_command", 774)
 		return
 	}
 	if len(message) > 256 {
@@ -199,7 +252,7 @@ func (b *Bot) Chat(message string) {
 		WriteUByte(0x00).
 		// Checksum (0 is invalid, use 1)
 		WriteUByte(0x01).
-		Send("chat_message", 1234)
+		Send("chat_message", 774, 772)
 }
 
 func binaryBigEndianUint64(b []byte) uint64 {
@@ -298,7 +351,24 @@ func (b *Bot) Start() error {
 func (b *Bot) run() error {
 	b.mu.RLock()
 	connectFns := append([]ConnectHandler(nil), b.connectFns...)
+	packetFns := make(map[string][]statePacketHandler, len(b.packetFns))
+	for name, handlers := range b.packetFns {
+		packetFns[name] = append([]statePacketHandler(nil), handlers...)
+	}
 	b.mu.RUnlock()
+
+	for _, handlers := range packetFns {
+		for _, sh := range handlers {
+			if len(sh.supportedVersions) == 0 {
+				continue
+			}
+			if selected, ok := selectBestPacketHandlerForProtocol(sh.packetName, sh.state, b.Protocol, handlers); ok && selected.packetName == sh.packetName && selected.state == sh.state && selected.supportedVersions[0] == sh.supportedVersions[0] {
+				if versions, ok, compatible := packetbuilder.CheckPacketCompatibility(sh.packetName, sh.state, "in", b.Protocol, sh.supportedVersions...); ok && !compatible {
+					fmt.Printf("INCOMING packet %s state %s nie jest kompatybilny z %d, wspiera tylko %s\n", sh.packetName, sh.state, b.Protocol, packetbuilder.FormatVersionRange(versions))
+				}
+			}
+		}
+	}
 
 	reader := bufio.NewReader(b.Conn)
 	ticker := time.NewTicker(50 * time.Millisecond)
@@ -375,10 +445,8 @@ func (b *Bot) run() error {
 			}
 		}
 
-		for _, sh := range stateHandlers {
-			if sh.state == b.State {
-				sh.handler(data)
-			}
+		if selected, ok := selectBestPacketHandlerForProtocol(packetName, b.State, b.Protocol, stateHandlers); ok {
+			selected.handler(data)
 		}
 	}
 }

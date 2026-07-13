@@ -3,4 +3,4 @@ dlaczego?
 a bo za dużo czasu poświęciłem robiąc to więc tylko część jest open source masz w "main.go" najważniejszą logike bota
 a w functions/createBot.go mózg bota
 
-Ten kod miał 255 linijek i 5563 znaków
+Ten kod miał 321 linijek i 8101 znaków
