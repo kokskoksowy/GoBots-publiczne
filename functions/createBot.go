@@ -34,10 +34,8 @@ type ChatHandler func(message string)
 type SystemChatHandler func(message string)
 type PacketNameHandler func(data []byte)
 type statePacketHandler struct {
-	state             string
-	packetName        string
-	supportedVersions []int
-	handler           PacketNameHandler
+	state   string
+	handler PacketNameHandler
 }
 
 type Bot struct {
@@ -71,6 +69,7 @@ type Bot struct {
 	packetFns            map[string][]statePacketHandler
 	startOnce            sync.Once
 	endedOnce            sync.Once
+	incomingWarnings     []string
 }
 
 func CreateBot(proxyAddr, ip, port, name string, protocol int, intent int) (*Bot, error) {
@@ -108,9 +107,9 @@ func CreateBot(proxyAddr, ip, port, name string, protocol int, intent int) (*Bot
 		bot.emitEnded(reason)
 		_ = bot.Close()
 	}
-	bot.OnPacketInState("login", "disconnect", 774, registerDisconnect)
-	bot.OnPacketInState("configuration", "disconnect", 774, registerDisconnect)
-	bot.OnPacketInState("play", "kick_disconnect", 774, registerDisconnect)
+	bot.OnPacketInState("login", "disconnect", registerDisconnect, 774)
+	bot.OnPacketInState("configuration", "disconnect", registerDisconnect, 774)
+	bot.OnPacketInState("play", "kick_disconnect", registerDisconnect, 774)
 
 	return bot, nil
 }
@@ -134,7 +133,7 @@ func (b *Bot) GetProtocol() int {
 	return b.Protocol
 }
 
-func (b *Bot) OnPacketInState(state, packetName string, supportedProtocol int, handler func([]byte), supportedVersions ...int) {
+func (b *Bot) OnPacketInState(state, packetName string, handler func([]byte), supportedProtocol int) {
 	if state == "" {
 		log.Fatalf("error: empty state for packet %q", packetName)
 	}
@@ -145,13 +144,126 @@ func (b *Bot) OnPacketInState(state, packetName string, supportedProtocol int, h
 		log.Fatalf("error: packet %q does not exist in state %q for protocol %d", packetName, state, b.Protocol)
 	}
 
+	// Check compatibility for incoming packet handlers: if the provided
+	// supportedProtocol group doesn't include the bot's actual protocol,
+	// register a warning to be printed once at startup.
+	if entry, found := translator.FindCompatibilityEntry(packetName, supportedProtocol, state, "in"); found {
+		supported := false
+		for _, v := range entry.Versions {
+			if v == b.Protocol {
+				supported = true
+				break
+			}
+		}
+		if !supported {
+			minV, maxV := entry.Versions[0], entry.Versions[0]
+			for _, v := range entry.Versions {
+				if v < minV {
+					minV = v
+				}
+				if v > maxV {
+					maxV = v
+				}
+			}
+			warning := fmt.Sprintf("INCOMING packet %s state %s nie jest kompatybilny z %d wspiera tylko %d - %d", packetName, state, b.Protocol, minV, maxV)
+			b.mu.Lock()
+			exists := false
+			for _, w := range b.incomingWarnings {
+				if w == warning {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				b.incomingWarnings = append(b.incomingWarnings, warning)
+			}
+			b.mu.Unlock()
+		}
+	}
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.packetFns[packetName] = append(b.packetFns[packetName], statePacketHandler{
-		state:             state,
-		packetName:        packetName,
-		supportedVersions: append([]int{supportedProtocol}, supportedVersions...),
-		handler:           handler,
+		state:   state,
+		handler: handler,
+	})
+}
+
+// OnPacketInStateCandidates registers a handler for an incoming packet name in a
+// given state and accepts multiple visual supportedProtocol tags. It will
+// record compatibility warnings for each candidate but register the handler
+// only once to avoid duplicate invocations.
+func (b *Bot) OnPacketInStateCandidates(state, packetName string, handler func([]byte), supportedProtocols []int) {
+	if state == "" {
+		log.Fatalf("error: empty state for packet %q", packetName)
+	}
+	if packetName == "" {
+		log.Fatalf("error: empty packet name")
+	}
+	if translator.StringToProtocol(packetName, b.Protocol, state, "in") < 0 {
+		log.Fatalf("error: packet %q does not exist in state %q for protocol %d", packetName, state, b.Protocol)
+	}
+
+	// If any candidate group includes the bot's current protocol, prefer it and
+	// do not emit a warning. If none include the current protocol, emit a
+	// single warning (and still register the handler using one of the
+	// candidate listeners).
+	var (
+		foundAnyEntry      = false
+		compatibleFound    = false
+		firstEntryMin      int
+		firstEntryMax      int
+		firstEntryRecorded = false
+	)
+
+	for _, supportedProtocol := range supportedProtocols {
+		if entry, found := translator.FindCompatibilityEntry(packetName, supportedProtocol, state, "in"); found {
+			foundAnyEntry = true
+			// compute min/max for this entry for potential warning
+			minV, maxV := entry.Versions[0], entry.Versions[0]
+			for _, v := range entry.Versions {
+				if v < minV {
+					minV = v
+				}
+				if v > maxV {
+					maxV = v
+				}
+				if v == b.Protocol {
+					compatibleFound = true
+				}
+			}
+			if !firstEntryRecorded {
+				firstEntryMin = minV
+				firstEntryMax = maxV
+				firstEntryRecorded = true
+			}
+			if compatibleFound {
+				break
+			}
+		}
+	}
+
+	if !compatibleFound && foundAnyEntry {
+		warning := fmt.Sprintf("INCOMING packet %s state %s nie jest kompatybilny z %d wspiera tylko %d - %d", packetName, state, b.Protocol, firstEntryMin, firstEntryMax)
+		b.mu.Lock()
+		exists := false
+		for _, w := range b.incomingWarnings {
+			if w == warning {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			b.incomingWarnings = append(b.incomingWarnings, warning)
+		}
+		b.mu.Unlock()
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.packetFns[packetName] = append(b.packetFns[packetName], statePacketHandler{
+		state:   state,
+		handler: handler,
 	})
 }
 
@@ -161,55 +273,6 @@ func (b *Bot) GetState() string {
 
 func (b *Bot) GetCompressionThreshold() int {
 	return b.ComprestionThreshold
-}
-
-func selectBestPacketHandlerForProtocol(packetName, state string, protocol int, handlers []statePacketHandler) (statePacketHandler, bool) {
-	var best statePacketHandler
-	var bestDistance int
-	var found bool
-
-	for _, handler := range handlers {
-		if handler.state != state || handler.packetName != packetName {
-			continue
-		}
-		if len(handler.supportedVersions) == 0 {
-			continue
-		}
-		if versions, ok, _ := packetbuilder.CheckPacketCompatibility(handler.packetName, handler.state, "in", protocol, handler.supportedVersions...); ok {
-			distance := nearestVersionDistance(protocol, versions)
-			if !found || distance < bestDistance {
-				best = handler
-				bestDistance = distance
-				found = true
-			}
-		}
-	}
-
-	if !found {
-		return statePacketHandler{}, false
-	}
-	return best, true
-}
-
-func nearestVersionDistance(protocol int, versions []int) int {
-	if len(versions) == 0 {
-		return 1 << 30
-	}
-	best := abs(protocol - versions[0])
-	for _, version := range versions[1:] {
-		distance := abs(protocol - version)
-		if distance < best {
-			best = distance
-		}
-	}
-	return best
-}
-
-func abs(value int) int {
-	if value < 0 {
-		return -value
-	}
-	return value
 }
 
 func (b *Bot) Chat(message string) {
@@ -238,8 +301,8 @@ func (b *Bot) Chat(message string) {
 	salt := int64(binaryBigEndianUint64(saltBytes[:]))
 	timestamp := time.Now().UnixMilli()
 
-	packetbuilder.Connection(b).
-		WriteString(message).
+	bldr := packetbuilder.Connection(b)
+	bldr.WriteString(message).
 		WriteLong(timestamp).
 		WriteLong(salt).
 		// Signature absent (Prefixed Optional Byte Array)
@@ -251,8 +314,10 @@ func (b *Bot) Chat(message string) {
 		WriteUByte(0x00).
 		WriteUByte(0x00).
 		// Checksum (0 is invalid, use 1)
-		WriteUByte(0x01).
-		Send("chat_message", 774, 772)
+		WriteUByte(0x01)
+
+	// Choose the best visual tag from candidates (prefer compatible with bot.Protocol)
+	bldr.SendWithCandidates("chat_message", []int{774, 772})
 }
 
 func binaryBigEndianUint64(b []byte) uint64 {
@@ -351,24 +416,7 @@ func (b *Bot) Start() error {
 func (b *Bot) run() error {
 	b.mu.RLock()
 	connectFns := append([]ConnectHandler(nil), b.connectFns...)
-	packetFns := make(map[string][]statePacketHandler, len(b.packetFns))
-	for name, handlers := range b.packetFns {
-		packetFns[name] = append([]statePacketHandler(nil), handlers...)
-	}
 	b.mu.RUnlock()
-
-	for _, handlers := range packetFns {
-		for _, sh := range handlers {
-			if len(sh.supportedVersions) == 0 {
-				continue
-			}
-			if selected, ok := selectBestPacketHandlerForProtocol(sh.packetName, sh.state, b.Protocol, handlers); ok && selected.packetName == sh.packetName && selected.state == sh.state && selected.supportedVersions[0] == sh.supportedVersions[0] {
-				if versions, ok, compatible := packetbuilder.CheckPacketCompatibility(sh.packetName, sh.state, "in", b.Protocol, sh.supportedVersions...); ok && !compatible {
-					fmt.Printf("INCOMING packet %s state %s nie jest kompatybilny z %d, wspiera tylko %s\n", sh.packetName, sh.state, b.Protocol, packetbuilder.FormatVersionRange(versions))
-				}
-			}
-		}
-	}
 
 	reader := bufio.NewReader(b.Conn)
 	ticker := time.NewTicker(50 * time.Millisecond)
@@ -401,6 +449,15 @@ func (b *Bot) run() error {
 
 	for _, fn := range connectFns {
 		fn()
+	}
+
+	// Print incoming compatibility warnings once at startup
+	b.mu.Lock()
+	warnings := append([]string(nil), b.incomingWarnings...)
+	b.incomingWarnings = nil
+	b.mu.Unlock()
+	for _, w := range warnings {
+		fmt.Println(w)
 	}
 
 	for {
@@ -445,8 +502,10 @@ func (b *Bot) run() error {
 			}
 		}
 
-		if selected, ok := selectBestPacketHandlerForProtocol(packetName, b.State, b.Protocol, stateHandlers); ok {
-			selected.handler(data)
+		for _, sh := range stateHandlers {
+			if sh.state == b.State {
+				sh.handler(data)
+			}
 		}
 	}
 }

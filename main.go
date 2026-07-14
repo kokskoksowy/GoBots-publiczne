@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -16,14 +17,8 @@ import (
 	"GoBots/functions"
 )
 
-func main() { // a witam ciebie widzę że zainteresowały cię moje boty huh?
-	// to jest główny kod w nim jest prawie cała logika jak zachowuje się bot lecz tu nie znajdziesz jak bypassuje sonara lub jak wysyłane i handlowane są pakiety itp
-	//więc jeżeli chciałbyś coś ulepszyć lub się za wzorować na moim kodzie bez problemu:)
-	// i tak używałem troche ai bo kto by nie używał w 21 wieku i nie myśl sobie że mu napisałem "siema zrobisz mi botowanie serwerów mc z bypassem na antiboty+proxy+sotra internetowa+huj wie co napisać"
-
-	// miło by było jakbyś mógł ulepszyć bota ale to już twoja wola (ja już sam się zajmę pakietami itp w /api masz fragment jak się robią pakiety elo)
-
-	address := "83.168.94.248:50022"
+func main() {
+	address := "83.168.94.238:30071"
 	version := 775
 	bots := 100
 	debug := false
@@ -343,8 +338,23 @@ type linkNickEntry struct {
 	Nick  string `json:"nick"`
 }
 
+func resolveDataPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	if filepath.IsAbs(path) {
+		return path
+	}
+	if exe, err := os.Executable(); err == nil {
+		if dir := filepath.Dir(exe); dir != "" {
+			return filepath.Join(dir, path)
+		}
+	}
+	return path
+}
+
 func loadLinkNicks(path string) ([]linkNickEntry, error) {
-	file, err := os.Open(path)
+	file, err := os.Open(resolveDataPath(path))
 	if err != nil {
 		return nil, err
 	}
@@ -403,7 +413,7 @@ func normalizeProxyLinkNick(line string) string {
 }
 
 func loadLines(path string) ([]string, error) {
-	file, err := os.Open(path)
+	file, err := os.Open(resolveDataPath(path))
 	if err != nil {
 		return nil, err
 	}

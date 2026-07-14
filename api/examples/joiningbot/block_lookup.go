@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"sync"
 )
@@ -51,7 +50,7 @@ func loadBlockLookup(protocolVersion int) (*blockLookup, error) {
 		return cached, nil
 	}
 
-	path := filepath.Join("api", "protocol", fmt.Sprintf("%d.json", protocolVersion))
+	path := resolveDataPath("api", "protocol", fmt.Sprintf("%d.json", protocolVersion))
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read protocol file %s: %w", path, err)
